@@ -9,7 +9,8 @@
  *      counts, retention prunes to the newest N;
  *   2. repair --from = backup verified (quick_check + sessions readable),
  *      broken index quarantined IN PLACE (evidence kept), backup COPIED in
- *      (never moved), re-verified after the swap;
+ *      (never moved), including committed WAL contents, re-verified after
+ *      the swap;
  *   3. repair without --from = no-backup salvage: row-by-row extraction
  *      from the corrupt file into a fresh schema — broken page ranges
  *      bisect to single rows, a corrupt cell nulls its own column, small
@@ -25,7 +26,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -199,6 +200,111 @@ test("repair --from: verifies the backup, quarantines in place, copies (never mo
         rmSync(dir, { recursive: true, force: true });
     }
 });
+
+for (const journalMode of ["WAL", "DELETE"]) {
+    test(`repair --from: restores the committed ${journalMode} snapshot without changing the source`, { skip: SKIP_NO_ENGINE }, async () => {
+        const dir = tmpDir();
+        const sourceDir = mkdtempSync(join(tmpdir(), "bili-backup's "));
+        try {
+            const from = buildSeedDb(sourceDir);
+            const { db: source } = openSqliteDatabase(from);
+            try {
+                source.exec(`PRAGMA journal_mode=${journalMode}`);
+                if (journalMode === "WAL") source.exec("PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE)");
+                source.prepare("INSERT INTO sessions (session_id, protocol, status, created_at, updated_at, meta_json, stats_json) VALUES ('s-wal', 'openai', 'active', 1, 1, '{}', '{}')").run();
+                source.prepare("UPDATE sessions SET meta_json = ? WHERE session_id = 's0-seed'").run(JSON.stringify({ committed: true }));
+                source.prepare("INSERT INTO kv_store (namespace, key, value_json, updated_at) VALUES ('restore', 'committed', ?, 1)").run(JSON.stringify({ from: journalMode }));
+                const payload = Buffer.from("committed content must survive the restore");
+                source.prepare("INSERT INTO content (hash, byte_len, refcount, algo, bytes) VALUES ('hash-committed', ?, 1, 'sha256', ?)").run(payload.length, payload);
+                const expectedSessions = source.prepare("SELECT * FROM sessions ORDER BY session_id").all();
+                const expectedKv = source.prepare("SELECT * FROM kv_store ORDER BY namespace, key").all();
+                const before = readFileSync(from);
+                const wal = journalMode === "WAL" ? readFileSync(`${from}-wal`) : null;
+                if (wal) assert.ok(wal.length > 32, "the new rows must remain in an actual WAL");
+                if (process.platform !== "win32") chmodSync(from, 0o600);
+                const broken = Buffer.from("corrupt target database");
+                const dbPath = join(dir, "index.db");
+                writeFileSync(dbPath, broken);
+
+                const result = await runStorageRepairCommand({ dir, from, json: true });
+                assert.equal(result.code, 0, result.text);
+                const report = JSON.parse(result.text) as { sessionsRestored: number; source: string; quarantined: string[] };
+                assert.equal(report.source, from);
+                assert.equal(report.sessionsRestored, expectedSessions.length);
+                const { db: restored } = openSqliteDatabase(dbPath);
+                try {
+                    assert.deepEqual(restored.prepare("SELECT * FROM sessions ORDER BY session_id").all(), expectedSessions);
+                    assert.deepEqual(restored.prepare("SELECT * FROM kv_store ORDER BY namespace, key").all(), expectedKv);
+                    const row = restored.prepare("SELECT bytes FROM content WHERE hash = 'hash-committed'").get() as { bytes: Uint8Array };
+                    assert.deepEqual(Buffer.from(row.bytes), payload);
+                } finally {
+                    restored.close();
+                }
+                assert.deepEqual(readFileSync(from), before, "source main file remains unchanged");
+                if (wal) assert.deepEqual(readFileSync(`${from}-wal`), wal, "source WAL remains unchanged");
+                if (process.platform !== "win32") assert.equal(statSync(dbPath).mode & 0o777, 0o600);
+                assert.deepEqual(readFileSync(report.quarantined[0]), broken, "the corrupt destination remains recoverable");
+                assert.equal(readdirSync(dir).some((name) => name.startsWith(".bili-restore-")), false);
+            } finally {
+                source.close();
+            }
+        } finally {
+            rmSync(sourceDir, { recursive: true, force: true });
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+}
+
+test("repair --from: restores a sessions table created entirely in the WAL", { skip: SKIP_NO_ENGINE }, async () => {
+    const dir = tmpDir();
+    const from = join(dir, "source.db");
+    const { db: source } = openSqliteDatabase(from);
+    try {
+        source.exec("PRAGMA journal_mode=WAL; CREATE TABLE sessions (session_id TEXT PRIMARY KEY); INSERT INTO sessions VALUES ('wal-only')");
+        assert.ok(statSync(`${from}-wal`).size > 32);
+        writeFileSync(join(dir, "index.db"), "corrupt target database");
+        const result = await runStorageRepairCommand({ dir, from, json: true });
+        assert.equal(result.code, 0, result.text);
+        const { db: restored } = openSqliteDatabase(join(dir, "index.db"));
+        try {
+            const row = restored.prepare("SELECT session_id FROM sessions").get() as { session_id: string };
+            assert.equal(row.session_id, "wal-only");
+        } finally {
+            restored.close();
+        }
+    } finally {
+        source.close();
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+for (const hasTable of [true, false]) {
+    test(`repair --from: refuses ${hasTable ? "empty" : "missing"} sessions before quarantine and cleans staging`, { skip: SKIP_NO_ENGINE }, async () => {
+        const dir = tmpDir();
+        try {
+            const from = join(dir, "source.db");
+            const { db: source } = openSqliteDatabase(from);
+            try {
+                source.exec(hasTable ? "CREATE TABLE sessions (session_id TEXT PRIMARY KEY)" : "PRAGMA user_version=1");
+            } finally {
+                source.close();
+            }
+            const before = readFileSync(from);
+            const dbPath = join(dir, "index.db");
+            const broken = Buffer.from("corrupt target database");
+            writeFileSync(dbPath, broken);
+            const result = await runStorageRepairCommand({ dir, from });
+            assert.equal(result.code, 1, result.text);
+            assert.match(result.text, /no readable sessions table/);
+            assert.deepEqual(readFileSync(dbPath), broken);
+            assert.deepEqual(readFileSync(from), before);
+            assert.equal(listQuarantined(dir).length, 0);
+            assert.equal(readdirSync(dir).some((name) => name.startsWith(".bili-restore-")), false);
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+}
 
 test("repair refuses to swap a HEALTHY index for a backup (rollback-by-typo guard)", { skip: SKIP_NO_ENGINE }, async () => {
     const dir = tmpDir();

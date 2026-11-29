@@ -16,7 +16,8 @@
  *       <sessions>/backups/ are pruned to --keep (default 3).
  *
  *   bili storage repair [--from <backup.db>]
- *       With --from: the backup is verified (quick_check + sessions table),
+ *       With --from: a consistent snapshot of the backup, including its
+ *       committed WAL contents, is verified (quick_check + sessions table),
  *       the broken index.db is quarantined IN PLACE (index.db.corrupt-<ts>,
  *       alongside its -wal/-shm and .chk verdict cache — evidence kept,
  *       nothing deleted) and the backup is COPIED in (the backup itself
@@ -41,7 +42,7 @@
  * copy of itself) would silently discard newer sessions — the honest
  * rollback move stays a deliberate manual rename.
  */
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { sessionsDir } from "./paths.js";
@@ -90,6 +91,7 @@ interface RoDb {
     prepare(sql: string): {
         get(...args: unknown[]): Record<string, unknown>;
         all(...args: unknown[]): unknown[];
+        run(...args: unknown[]): unknown;
     };
     close(): void;
 }
@@ -264,9 +266,24 @@ function repairWithBackup(dir: string, dbPath: string, from: string, json: boole
     if (!existsSync(from)) return fail(`no such backup file: ${from}`);
     const v = quickCheckVerdict(from);
     if (!v.ok) return fail(`refused: the backup itself failed quick_check${v.corrupt ? " (proven corrupt)" : ""} — ${v.detail}; try a different backup`);
-    let sessionCount: number | null = null;
-    {
-        const ro = openReadOnly(from);
+    const stagingDir = mkdtempSync(join(dir, ".bili-restore-"));
+    const snapshot = join(stagingDir, "index.db");
+    try {
+        try {
+            const source = openReadOnly(from);
+            try {
+                source.prepare("VACUUM INTO ?").run(snapshot);
+            } finally {
+                source.close();
+            }
+            chmodSync(snapshot, statSync(from).mode & 0o777);
+        } catch (err) {
+            return fail(`restore snapshot failed for ${from}: ${String((err as Error)?.message ?? err)} — the destination was not touched`);
+        }
+        const verified = quickCheckVerdict(snapshot);
+        if (!verified.ok) return fail(`restore snapshot FAILED quick_check (${verified.detail}) — the destination was not touched`);
+        let sessionCount: number | null = null;
+        const ro = openReadOnly(snapshot);
         try {
             const row = ro.prepare("SELECT count(*) AS n FROM sessions").get() as { n?: number };
             sessionCount = typeof row?.n === "number" ? row.n : null;
@@ -275,28 +292,28 @@ function repairWithBackup(dir: string, dbPath: string, from: string, json: boole
         } finally {
             ro.close();
         }
+        if (sessionCount === null || sessionCount === 0) return fail(`refused: the backup has no readable sessions table (${sessionCount ?? "unreadable"}) — a valid index.db always has one; try a different backup`);
+        const moved = quarantine(dbPath, ts);
+        renameSync(snapshot, dbPath);
+        const after = quickCheckVerdict(dbPath);
+        if (!after.ok) {
+            return fail(`the restored index.db FAILED quick_check after installing the verified snapshot (${after.detail}) — the backup at ${from} is still intact; investigate the filesystem, then re-run`);
+        }
+        const data = { ok: true, mode: "from-backup", source: from, sessionsRestored: sessionCount, quarantined: moved, note: "restart bili to pick up the restored index" };
+        if (json) return { code: 0, text: `${JSON.stringify(data, null, 2)}\n` };
+        const lines = [
+            `restored ${dbPath} from backup ${from}`,
+            `  sessions in backup: ${sessionCount}`,
+            `  quick_check:        ok`,
+            `  quarantined:        ${moved.join(", ")}`,
+            `  backup untouched:   yes (copied, not moved)`,
+            "",
+            "restart bili (stop the proxy first) to pick up the restored index.",
+        ];
+        return { code: 0, text: `${lines.join("\n")}\n` };
+    } finally {
+        rmSync(stagingDir, { recursive: true, force: true });
     }
-    if (sessionCount === null || sessionCount === 0) return fail(`refused: the backup has no readable sessions table (${sessionCount ?? "unreadable"}) — a valid index.db always has one; try a different backup`);
-    const moved = quarantine(dbPath, ts);
-    copyFileSync(from, dbPath); // copy, never move — the backup stays intact
-    const after = quickCheckVerdict(dbPath);
-    if (!after.ok) {
-        // A verified source that fails after a plain copy is a filesystem
-        // problem, not a data problem — surface it loudly, leave the state.
-        return fail(`the restored index.db FAILED quick_check after the copy (${after.detail}) while the backup verified clean — the backup at ${from} is still intact; investigate the filesystem, then re-run`);
-    }
-    const data = { ok: true, mode: "from-backup", source: from, sessionsRestored: sessionCount, quarantined: moved, note: "restart bili to pick up the restored index" };
-    if (json) return { code: 0, text: `${JSON.stringify(data, null, 2)}\n` };
-    const lines = [
-        `restored ${dbPath} from backup ${from}`,
-        `  sessions in backup: ${sessionCount}`,
-        `  quick_check:        ok`,
-        `  quarantined:        ${moved.join(", ")}`,
-        `  backup untouched:   yes (copied, not moved)`,
-        "",
-        "restart bili (stop the proxy first) to pick up the restored index.",
-    ];
-    return { code: 0, text: `${lines.join("\n")}\n` };
 }
 
 // --- salvage (no backup) ------------------------------------------------------
